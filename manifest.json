@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.moistpalone.gardecam",
+  "name": "GardePro Camera",
+  "version": "1.0.0",
+  "author": "MoistPalone",
+  "license": "MIT",
+  "description": "Sync photos and videos from a GardePro E8 2.0 Pro trail camera over Bluetooth and Wi-Fi.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "GardePro Camera",
+    "description": "Sync and check a GardePro E8 2.0 Pro trail camera from your bar without the phone app.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "mediaDir": "",
+      "commandPath": "",
+      "bleMac": "",
+      "iface": "",
+      "maxSeconds": 900
+    },
+    "schema": [
+      {
+        "key": "mediaDir",
+        "type": "string",
+        "label": "Download folder (blank = ~/Pictures/GardePro)",
+        "defaultValue": ""
+      },
+      {
+        "key": "bleMac",
+        "type": "string",
+        "label": "Camera Bluetooth MAC (blank = use config file)",
+        "defaultValue": ""
+      },
+      {
+        "key": "iface",
+        "type": "string",
+        "label": "Wi-Fi interface, e.g. wlan0 (blank = use config file)",
+        "defaultValue": ""
+      },
+      {
+        "key": "commandPath",
+        "type": "string",
+        "label": "Custom gardecam command (blank = bundled script)",
+        "defaultValue": ""
+      },
+      {
+        "key": "maxSeconds",
+        "type": "integer",
+        "label": "Max seconds to start new download waves",
+        "min": 60,
+        "max": 7200,
+        "step": 60,
+        "defaultValue": 900
+      }
+    ]
+  }
+}

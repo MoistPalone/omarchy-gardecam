@@ -1,0 +1,54 @@
+{
+  "widget.title": "GardePro Camera",
+  "widget.subtitle": "E8 2.0 Pro · Trail camera",
+  "tooltip.idle": "GardePro camera — click for options, right-click to sync. Syncing pauses home Wi-Fi.",
+  "tooltip.running": "GardePro: %1 (home Wi-Fi paused)",
+  "tooltip.failed": "GardePro — last run failed. Click to view details or retry.",
+
+  "status.ready": "Ready to sync",
+  "status.starting": "Starting…",
+  "status.stopped": "Stopped — home Wi-Fi restored",
+
+  "phase.waking": "Waking camera over Bluetooth…",
+  "phase.joining": "Joining camera Wi-Fi hotspot…",
+  "phase.connected": "Connected to camera — reading SD card…",
+  "phase.downloading": "Downloading new files (%1 / %2)…",
+  "phase.restoring": "Reconnecting home Wi-Fi…",
+
+  "action.syncNow": "Sync now",
+  "action.busy": "Working…",
+  "action.stop": "Stop & reconnect",
+  "action.check": "Check camera",
+  "action.openFolder": "Open folder",
+
+  "wifiNote": "Uses Bluetooth to wake the camera, then its Wi-Fi hotspot. Home Wi-Fi/internet pauses during transfer and reconnects automatically. Close the GardePro phone app (or turn off phone Bluetooth) first.",
+
+  "storage.battery": "Battery %1%  ·  SD card %2 / %3 MB used",
+  "storage.counts": "%1 photos, %2 videos on card",
+  "storage.pending": {
+    "one": "%1 file not yet downloaded",
+    "other": "%1 files not yet downloaded"
+  },
+
+  "log.title": "Recent output",
+
+  "result.downloaded": {
+    "one": "Downloaded %1 new file in %2 s",
+    "other": "Downloaded %1 new files in %2 s"
+  },
+  "result.upToDate": "Already up to date — no new files",
+  "result.partial": {
+    "one": "Downloaded %1 new file (%2 failed)",
+    "other": "Downloaded %1 new files (%2 failed)"
+  },
+  "result.failed": "Sync failed (exit code %1)",
+  "result.inspectDone": "Camera check finished",
+  "result.inspectFailed": "Camera check failed (exit code %1)",
+  "result.wifiCheck": "%1 · check Wi-Fi reconnection",
+
+  "notify.startedTitle": "GardePro sync started",
+  "notify.startedBody": "Home Wi-Fi pauses during transfer and reconnects automatically.",
+  "notify.doneTitle": "GardePro sync finished",
+  "notify.stoppedTitle": "GardePro sync stopped",
+  "notify.failedTitle": "GardePro sync failed"
+}

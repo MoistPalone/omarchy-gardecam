@@ -1,0 +1,13 @@
+# Local secrets and virtual environments — never commit these
+.env
+.venv/
+venv/
+
+# Python / test caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Partial downloads and temporary preview artifacts
+*.part
+*.tmp

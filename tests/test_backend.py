@@ -103,6 +103,174 @@ class BackendHelpersTest(unittest.TestCase):
                     self.assertEqual(self.gc.default_home_connection(), "")
 
 
+class WifiSecretHandlingTest(unittest.TestCase):
+    """The camera hotspot password must never appear on a command line."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="gardecam-wifi-")
+        cls.cfg = Path(cls.tmp.name) / "env"
+        cls.cfg.write_text("GARDECAM_BLE_MAC=AA:BB:CC:DD:EE:FF\n", encoding="utf-8")
+        cls.gc = load_module(cls.cfg)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_password_never_on_command_line(self):
+        calls = []
+
+        def fake_run(cmd, timeout=30, input=None):
+            calls.append((list(cmd), input))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(self.gc, "run", side_effect=fake_run):
+            self.gc.activate_wifi_profile("gardecam", "wlan0", "S3cretPass!99")
+        self.assertEqual(len(calls), 1)
+        cmd, stdin_data = calls[0]
+        self.assertNotIn("S3cretPass!99", " ".join(cmd), "password must never appear in argv")
+        self.assertEqual(cmd[0], "nmcli")
+        self.assertIn("passwd-file", cmd)
+        self.assertEqual(stdin_data, "wifi-sec.psk:S3cretPass!99\n")
+
+    def test_fallback_uses_ask_stdin_without_leaking_argv(self):
+        calls = []
+        results = iter([
+            types.SimpleNamespace(returncode=1, stdout="", stderr="no"),
+            types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+        ])
+
+        def fake_run(cmd, timeout=30, input=None):
+            calls.append((list(cmd), input))
+            return next(results)
+
+        with mock.patch.object(self.gc, "run", side_effect=fake_run):
+            r = self.gc.activate_wifi_profile("gardecam", "wlan0", "AnotherPass42")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        for cmd, _stdin in calls:
+            self.assertNotIn("AnotherPass42", " ".join(cmd))
+        self.assertEqual(calls[0][1], "wifi-sec.psk:AnotherPass42\n")
+        self.assertIn("--ask", calls[1][0])
+        self.assertEqual(calls[1][1], "AnotherPass42\n")
+
+    def test_newline_password_rejected_before_any_call(self):
+        with mock.patch.object(self.gc, "run", side_effect=AssertionError("should not run")):
+            with self.assertRaises(ValueError):
+                self.gc.activate_wifi_profile("gardecam", "wlan0", "bad\npass")
+
+    def test_join_hotspot_profile_has_no_psk_argument(self):
+        """`connection add` must not carry the PSK; secrets arrive via stdin only."""
+        src = (ROOT / "gardecam.py").read_text(encoding="utf-8")
+        self.assertNotIn('"wifi-sec.psk", pwd', src)
+
+
+class FakeResponse:
+    def __init__(self, data: bytes, headers: dict | None = None):
+        self._data = data
+        self._pos = 0
+        self.headers = headers if headers is not None else {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n: int) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+
+class DownloadCapTest(unittest.TestCase):
+    """Per-file / total byte ceilings and the free-space floor."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="gardecam-cap-")
+        cls.cfg = Path(cls.tmp.name) / "env"
+        cls.cfg.write_text("GARDECAM_BLE_MAC=AA:BB:CC:DD:EE:FF\n", encoding="utf-8")
+        cls.gc = load_module(cls.cfg)
+        cls.outdir = Path(cls.tmp.name) / "media"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def item(self, size=None, fid=7):
+        return {"id": fid, "date": "20261230091500", "type": 1, "size": size}
+
+    def test_advertised_size_over_cap_skips_without_network(self):
+        with mock.patch.object(self.gc.NO_PROXY_OPENER, "open", side_effect=AssertionError("network used")):
+            with self.assertRaises(self.gc.SizeCapExceeded):
+                self.gc.download_one(self.item(size=999_999_999), self.outdir, {}, max_file_bytes=1024)
+        self.assertEqual(list(self.outdir.glob("*")), [])
+
+    def test_content_length_over_cap_skips_before_streaming(self):
+        resp = FakeResponse(b"", headers={"Content-Length": "999999"})
+        with mock.patch.object(self.gc.NO_PROXY_OPENER, "open", return_value=resp):
+            with self.assertRaises(self.gc.SizeCapExceeded):
+                self.gc.download_one(self.item(size=None), self.outdir, {}, max_file_bytes=1024)
+        self.assertEqual(list(self.outdir.glob("*")), [])
+
+    def test_midstream_overrun_aborts_and_removes_part(self):
+        # No Content-Length advertised: the cap must stop the write loop itself.
+        data = b"\xff\xd8" + b"\x00" * (64 * 1024)
+        resp = FakeResponse(data)  # headers empty
+        totals = self.gc.DownloadTotals(max_total_bytes=None)
+        with mock.patch.object(self.gc.NO_PROXY_OPENER, "open", return_value=resp):
+            with self.assertRaises(self.gc.SizeCapExceeded):
+                self.gc.download_one(self.item(size=None), self.outdir, {}, max_file_bytes=1024, totals=totals)
+        self.assertEqual(list(self.outdir.glob("*.part")), [])
+        self.assertFalse((self.outdir / "7_20261230_091500.jpg").exists())
+        self.assertEqual(totals.bytes, 0, "aborted partials must not count toward totals")
+
+    def test_normal_download_counts_totals(self):
+        data = b"\xff\xd8" + b"\xa0" * 4096
+        resp = FakeResponse(data, headers={"Content-Length": str(len(data))})
+        totals = self.gc.DownloadTotals(max_total_bytes=1024 * 1024)
+        with mock.patch.object(self.gc.NO_PROXY_OPENER, "open", return_value=resp):
+            path, fetched, note = self.gc.download_one(self.item(size=len(data)), self.outdir, {}, totals=totals)
+        self.assertTrue(fetched)
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(totals.bytes, len(data))
+        self.assertIn("MB", note)
+
+    def test_second_call_is_cached_without_network(self):
+        with mock.patch.object(self.gc.NO_PROXY_OPENER, "open", side_effect=AssertionError("network used")):
+            path, fetched, note = self.gc.download_one(self.item(size=None), self.outdir, {})
+        self.assertFalse(fetched)
+        self.assertEqual(note, "already had")
+
+    def test_total_ceiling_reached(self):
+        totals = self.gc.DownloadTotals(max_total_bytes=100)
+        totals.add(100)
+        self.assertTrue(totals.reached())
+        totals2 = self.gc.DownloadTotals(None)
+        totals2.add(999_999_999)
+        self.assertFalse(totals2.reached())
+
+    def test_low_free_space_stops_before_network(self):
+        usage = mock.Mock(free=1)
+        with mock.patch.object(self.gc.shutil, "disk_usage", return_value=usage):
+            with mock.patch.object(self.gc.NO_PROXY_OPENER, "open", side_effect=AssertionError("network used")):
+                with self.assertRaises(self.gc.SizeCapExceeded):
+                    self.gc.download_one(self.item(size=None), self.outdir, {}, min_free_bytes=1024 * 1048576)
+        self.assertEqual(list(self.outdir.glob("*")), [])
+
+    def test_disk_has_room(self):
+        usage = mock.Mock(free=2048 * 1048576)
+        with mock.patch.object(self.gc.shutil, "disk_usage", return_value=usage):
+            self.assertTrue(self.gc.disk_has_room(self.outdir, 1024 * 1048576))
+            usage.free = 512 * 1048576
+            self.assertFalse(self.gc.disk_has_room(self.outdir, 1024 * 1048576))
+            self.assertTrue(self.gc.disk_has_room(self.outdir, None))
+
+
 class CliPreflightTest(unittest.TestCase):
     def run_isolated(self, args, extra_env=None):
         with tempfile.TemporaryDirectory(prefix="gardecam-cli-") as tmp:

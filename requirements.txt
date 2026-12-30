@@ -1,1 +1,4 @@
-bleak>=3.1,<4
+# Pinned runtime dependencies (lockfile) — exact reviewed versions.
+# Install with: python -m pip install -r requirements.txt
+bleak==3.1.0
+dbus-fast==5.2.0

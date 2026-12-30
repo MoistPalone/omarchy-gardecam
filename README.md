@@ -24,6 +24,12 @@ Your media is safe:
 - A per-media-folder ledger (`.gardecam-downloaded.json`) tracks completed downloads.
 - GardePro's secondary 320×180 preview video track is stripped losslessly from MP4s with `ffmpeg` stream copy so players like VLC play them smoothly (skipped if `ffmpeg` is unavailable).
 
+Hard byte ceilings protect your disk:
+
+- **Per-file ceiling** (default `2048 MB`, `--max-file-mb` / `GARDECAM_MAX_FILE_MB`): a file whose advertised or streaming size exceeds it is skipped, and any in-flight partial transfer is aborted and its `.part` file removed.
+- **Per-pass total ceiling** (default `65536 MB`, `--max-total-mb` / `GARDECAM_MAX_TOTAL_MB`): once the pass has written this many bytes, no new downloads start (`0` disables).
+- **Free-space floor** (default `1024 MB`, `--min-free-mb` / `GARDECAM_MIN_FREE_MB`): downloads stop before your disk can be filled (`0` disables).
+
 ## Important behavior
 
 - **Single Wi-Fi radio:** the computer joins the camera's Wi-Fi hotspot to download, so **home Wi-Fi and internet pause during transfers**. Wi-Fi reconnects automatically afterward via `try/finally` cleanup plus an independent watchdog process that also restores Wi-Fi if the script is killed or hangs.
@@ -66,7 +72,7 @@ If you do not already have `bleak` available, the easiest options are:
   python3 -m venv ~/.local/share/gardecam/venv
   ```
 
-  Then use `~/.local/share/gardecam/venv/bin/python -m pip` with `requirements.txt` from this repository (pass its `install` subcommand together with `-r requirements.txt`, which installs the pinned `bleak` range). See the [bleak installation guide](https://bleak.readthedocs.io/en/latest/installation.html) for details.
+  Then use `~/.local/share/gardecam/venv/bin/python -m pip` with `requirements.txt` from this repository (pass its `install` subcommand together with `-r requirements.txt`, which installs the exact pinned dependency versions from the reviewed lockfile). See the [bleak installation guide](https://bleak.readthedocs.io/en/latest/installation.html) for details.
 
 If you already keep `bleak` in another virtualenv, set `GARDECAM_PYTHON` to its Python binary (in your environment or in `~/.config/gardecam/env`). Note that `~` in `GARDECAM_PYTHON` is not expanded, so use an absolute path there (or leave it unset to auto-detect the default `~/.local/share/gardecam/venv`). You can also override `commandPath` in the widget settings to point at any wrapper script that launches `gardecam.py` with your preferred Python.
 
@@ -142,13 +148,14 @@ Useful flags:
 - `--ble-mac MAC`, `--iface IFACE`: override `GARDECAM_BLE_MAC` / `GARDECAM_IFACE` per run
 - `sync --max-seconds N` (default `900`, `0` = unlimited): stop starting new download waves after N seconds
 - `sync --max-files N`: download at most N files this pass
+- `sync --max-file-mb N` / `--max-total-mb N` / `--min-free-mb N`: transfer size ceilings and the free-space floor (defaults `2048`, `65536`, `1024`; `0` disables a ceiling)
 - `inspect --samples N` (default `2`): sample files to download during inspect (`0` = none)
 - `--json-progress`: emit structured `@@GARDECAM@@ {"event": ...}` JSON lines (`stage`, `status`, `plan`, `progress`, `complete`) for UI wrappers
 
 ## How it works
 
 1. Connects over BLE (Nordic UART service) and writes `AT+WAKEPULSE=10\r\n` / `AT+WAKEPULSE=50\r\n` pulses to wake the camera's Wi-Fi hotspot, holding BLE open while joining and reading hotspot credentials from BLE notifications.
-2. Connects `IFACE` to the camera hotspot via a temporary NetworkManager profile (`gardecam`, `autoconnect=no`, `ipv4.never-default=yes`) so it never hijacks default internet routes permanently.
+2. Connects `IFACE` to the camera hotspot via a temporary NetworkManager profile (`gardecam`, `autoconnect=no`, `ipv4.never-default=yes`) so it never hijacks default internet routes permanently. The hotspot password is supplied to `nmcli` **over stdin** (`connection up ... passwd-file /dev/fd/0`, with `--ask` as fallback) so it never appears in a command line that other local users could read from `/proc/*/cmdline`.
 3. Keeps the camera hotspot awake via `http://192.168.8.1:8080/cmd/standby/reset` and lists files through `/list/detail/JPG/<startId>/500` and video endpoints.
 4. Downloads originals from `http://192.168.8.1:8080/file/<id>/<JPG|MP4>` to `.part` files, verifies them, records them in `.gardecam-downloaded.json`, and remuxes MP4s without the preview track when `ffmpeg` is present.
 5. Restores your previous Wi-Fi connection on exit, on SIGTERM/SIGINT, or via the independent watchdog if the process is killed.

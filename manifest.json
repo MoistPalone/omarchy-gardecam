@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.moistpalone.gardecam",
   "name": "GardePro Camera",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "MoistPalone",
   "license": "MIT",
   "description": "Sync photos and videos from a GardePro E8 2.0 Pro trail camera over Bluetooth and Wi-Fi.",

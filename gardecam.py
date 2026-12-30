@@ -159,10 +159,10 @@ def acquire_instance_lock():
 # ---------------------------------------------------------------- subprocess
 
 
-def run(cmd: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
+def run(cmd: list[str], timeout: float = 30, input: str | None = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, errors="replace"
+            cmd, capture_output=True, text=True, timeout=timeout, errors="replace", input=input
         )
     except subprocess.TimeoutExpired as e:
         return subprocess.CompletedProcess(cmd, 124, e.stdout or "", (e.stderr or "") + " (timed out)")
@@ -170,6 +170,40 @@ def run(cmd: list[str], timeout: float = 30) -> subprocess.CompletedProcess:
 
 def nm(*args: str, timeout: float = 30) -> subprocess.CompletedProcess:
     return run(["nmcli", *args], timeout=timeout)
+
+
+def activate_wifi_profile(
+    profile: str, iface: str, password: str, wait: int = 30, timeout: float = 45
+) -> subprocess.CompletedProcess:
+    """Activate a Wi-Fi profile whose PSK is not stored, feeding the secret to
+    nmcli via stdin so it never appears on a command line (where any local
+    user could read it from /proc/*/cmdline while the connection is created).
+
+    Primary path: `nmcli connection up ... passwd-file /dev/fd/0` — the
+    documented way to supply secrets during activation; nmcli reads the
+    passwd file from its own stdin. Fallback: `--ask`, which prompts for the
+    missing secret and likewise reads it from stdin.
+    """
+    if "\n" in password or "\r" in password:
+        raise ValueError("Wi-Fi password contains a newline; refusing to pass it to nmcli")
+    attempts = [
+        (
+            ["--wait", str(wait), "connection", "up", profile, "ifname", iface, "passwd-file", "/dev/fd/0"],
+            f"wifi-sec.psk:{password}\n",
+        ),
+        (
+            ["--wait", str(wait), "--ask", "connection", "up", profile, "ifname", iface],
+            f"{password}\n",
+        ),
+    ]
+    last: subprocess.CompletedProcess | None = None
+    for args, stdin_data in attempts:
+        result = run(["nmcli", *args], timeout=timeout, input=stdin_data)
+        if result.returncode == 0:
+            return result
+        last = result
+    assert last is not None
+    return last
 
 
 # ---------------------------------------------------------------- nmcli / wifi helpers
@@ -263,6 +297,12 @@ def find_hotspot() -> tuple[str, int] | None:
 
 
 class ApiError(RuntimeError):
+    pass
+
+
+class SizeCapExceeded(ApiError):
+    """A transfer was skipped or aborted because it exceeded a configured
+    byte ceiling (per-file, per-pass total, or free-disk-space floor)."""
     pass
 
 
@@ -616,7 +656,7 @@ class CameraSession:
                 add = nm(
                     "connection", "add", "type", "wifi", "ifname", IFACE,
                     "con-name", PROFILE, "ssid", ssid,
-                    "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", pwd,
+                    "wifi-sec.key-mgmt", "wpa-psk",
                     "connection.autoconnect", "no",
                     "ipv4.never-default", "yes", "ipv4.ignore-auto-dns", "yes",
                     "ipv6.method", "disabled",
@@ -627,7 +667,9 @@ class CameraSession:
                     time.sleep(3)
                     continue
                 self.wifi_touched = True  # bringing this up drops single-radio home Wi-Fi
-                up = nm("--wait", "30", "connection", "up", PROFILE, "ifname", IFACE, timeout=40)
+                # The PSK is handed to nmcli over stdin (never on the command
+                # line); NetworkManager stores it in the profile on success.
+                up = activate_wifi_profile(PROFILE, IFACE, pwd, wait=30, timeout=45)
                 if on_camera_wifi() or (on_camera_subnet() and not current_ssid()):
                     return True
                 log(f"  Wi-Fi join not complete: {(up.stderr or up.stdout).strip()[:200]}")
@@ -787,7 +829,41 @@ def remux_if_needed(path: Path) -> bool:
     return False
 
 
-def download_one(it: dict, outdir: Path, ledger: dict) -> tuple[Path, bool, str]:
+class DownloadTotals:
+    """Thread-safe accumulator for bytes written this pass, used to enforce
+    the per-pass total byte ceiling."""
+
+    def __init__(self, max_total_bytes: int | None):
+        self.lock = threading.Lock()
+        self.bytes = 0
+        self.max_total_bytes = max_total_bytes
+
+    def add(self, n: int) -> None:
+        with self.lock:
+            self.bytes += n
+
+    def reached(self) -> bool:
+        with self.lock:
+            return self.max_total_bytes is not None and self.bytes >= self.max_total_bytes
+
+
+def disk_has_room(outdir: Path, min_free_bytes: int | None) -> bool:
+    if min_free_bytes is None:
+        return True
+    try:
+        return shutil.disk_usage(str(outdir)).free >= min_free_bytes
+    except OSError:
+        return True
+
+
+def download_one(
+    it: dict,
+    outdir: Path,
+    ledger: dict,
+    max_file_bytes: int | None = None,
+    totals: DownloadTotals | None = None,
+    min_free_bytes: int | None = None,
+) -> tuple[Path, bool, str]:
     fid = int(it["id"])
     kind = entry_kind(it)
     key = entry_key(it)
@@ -797,6 +873,17 @@ def download_one(it: dict, outdir: Path, ledger: dict) -> tuple[Path, bool, str]
         return local_path_for(it, outdir, ledger), False, "already had"
 
     expected_size = it.get("size") if isinstance(it.get("size"), int) else None
+    # Hard ceilings: never let a hostile/buggy camera response write an
+    # unbounded amount of data to disk.
+    if max_file_bytes is not None and expected_size is not None and expected_size > max_file_bytes:
+        raise SizeCapExceeded(
+            f"{key}: advertised size {expected_size} bytes exceeds the per-file ceiling "
+            f"of {max_file_bytes} bytes; skipping"
+        )
+    if not disk_has_room(outdir, min_free_bytes):
+        raise SizeCapExceeded(
+            f"{key}: free disk space is below the safety floor; stopping downloads"
+        )
     tmp = final.with_suffix(final.suffix + ".part")
     tmp.unlink(missing_ok=True)
 
@@ -806,23 +893,45 @@ def download_one(it: dict, outdir: Path, ledger: dict) -> tuple[Path, bool, str]
     url = f"{BASE}/file/{fid}/{kind}"
     deadline = time.monotonic() + 1800
 
-    with NO_PROXY_OPENER.open(url, timeout=60) as resp, open(tmp, "wb") as f:
-        while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"{key}: exceeded 30 min transfer ceiling")
+    try:
+        with NO_PROXY_OPENER.open(url, timeout=60) as resp, open(tmp, "wb") as f:
+            content_length = None
             try:
-                sock = resp.fp.raw._sock  # type: ignore[attr-defined]
-                if sock:
-                    sock.settimeout(60)
-            except Exception:
-                pass
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            if len(first_bytes) < 64:
-                first_bytes += chunk[: 64 - len(first_bytes)]
-            f.write(chunk)
-            received += len(chunk)
+                content_length = int(resp.headers.get("Content-Length", ""))
+            except (ValueError, TypeError):
+                content_length = None
+            if max_file_bytes is not None and content_length is not None and content_length > max_file_bytes:
+                raise SizeCapExceeded(
+                    f"{key}: Content-Length {content_length} bytes exceeds the per-file "
+                    f"ceiling of {max_file_bytes} bytes; skipping"
+                )
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{key}: exceeded 30 min transfer ceiling")
+                try:
+                    sock = resp.fp.raw._sock  # type: ignore[attr-defined]
+                    if sock:
+                        sock.settimeout(60)
+                except Exception:
+                    pass
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                if len(first_bytes) < 64:
+                    first_bytes += chunk[: 64 - len(first_bytes)]
+                f.write(chunk)
+                received += len(chunk)
+                if max_file_bytes is not None and received > max_file_bytes:
+                    raise SizeCapExceeded(
+                        f"{key}: received {received} bytes, exceeding the per-file "
+                        f"ceiling of {max_file_bytes} bytes; aborting partial transfer"
+                    )
+    except SizeCapExceeded:
+        tmp.unlink(missing_ok=True)
+        raise
+    except TimeoutError:
+        tmp.unlink(missing_ok=True)
+        raise
 
     if received == 0:
         tmp.unlink(missing_ok=True)
@@ -839,6 +948,8 @@ def download_one(it: dict, outdir: Path, ledger: dict) -> tuple[Path, bool, str]
     os.replace(tmp, final)
     dt = max(0.001, time.monotonic() - t0)
     mbps = received / 1048576 / dt
+    if totals is not None:
+        totals.add(received)
 
     note = f"{received / 1048576:.1f} MB in {dt:.1f}s ({mbps:.1f} MB/s)"
     if expected_size and expected_size != received:
@@ -918,10 +1029,16 @@ def cmd_inspect(args) -> int:
             p_sample = next((it for it in items if entry_kind(it) == "JPG"), None)
             v_sample = next((it for it in items if entry_kind(it) == "MP4"), None)
             chosen = [x for x in (p_sample, v_sample) if x is not None][: max(1, args.samples)]
+            s_max_file = args.max_file_mb * 1048576 if args.max_file_mb > 0 else None
+            s_min_free = args.min_free_mb * 1048576 if args.min_free_mb > 0 else None
             for it in chosen:
                 try:
-                    path, fetched, note = download_one(it, outdir, ledger)
+                    path, fetched, note = download_one(
+                        it, outdir, ledger, max_file_bytes=s_max_file, min_free_bytes=s_min_free
+                    )
                     log(f"  {'Saved' if fetched else 'Have'}: {path} ({note})")
+                except SizeCapExceeded as e:
+                    log(f"  ~ sample skipped: {e}")
                 except Exception as e:
                     log(f"  ! sample id={it['id']} failed: {e}")
     return 0
@@ -941,6 +1058,11 @@ def cmd_sync(args) -> int:
     budget = args.max_seconds
     hard_timeout = max(120, budget + 150) if budget > 0 else 6 * 3600
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    max_file_bytes = args.max_file_mb * 1048576 if args.max_file_mb > 0 else None
+    max_total_bytes = args.max_total_mb * 1048576 if args.max_total_mb > 0 else None
+    min_free_bytes = args.min_free_mb * 1048576 if args.min_free_mb > 0 else None
+    totals = DownloadTotals(max_total_bytes)
 
     with CameraSession(session_timeout=hard_timeout, retries=args.retries) as cam:
         st: dict = {}
@@ -987,9 +1109,13 @@ def cmd_sync(args) -> int:
         done_count = 0
         fetched_count = 0
         failed: list[dict] = []
+        skipped: list[dict] = []
 
         def work(it):
-            return download_one(it, outdir, ledger)
+            return download_one(
+                it, outdir, ledger,
+                max_file_bytes=max_file_bytes, totals=totals, min_free_bytes=min_free_bytes,
+            )
 
         # Submit in waves so --max-seconds actually bounds the session.
         remaining = list(todo)
@@ -998,6 +1124,12 @@ def cmd_sync(args) -> int:
             while remaining:
                 if budget > 0 and time.monotonic() - start > budget:
                     log("Time budget for this pass reached; finishing in-flight downloads and reconnecting Wi-Fi...")
+                    break
+                if totals.reached():
+                    log(f"Total ceiling reached ({totals.bytes} bytes downloaded this pass); stopping new downloads.")
+                    break
+                if not disk_has_room(outdir, min_free_bytes):
+                    log("Free disk space dropped below the safety floor; stopping new downloads.")
                     break
                 wave = remaining[:wave_size]
                 remaining = remaining[wave_size:]
@@ -1013,6 +1145,10 @@ def cmd_sync(args) -> int:
                                 fetched_count += 1
                             log(f"[{done_count}/{len(todo)}] + {path.name} ({note})")
                         emit_event("progress", done=done_count, total=len(todo), downloaded=fetched_count, ok=True, name=path.name)
+                    except SizeCapExceeded as e:
+                        log(f"[{done_count}/{len(todo)}] ~ skipped id={it['id']}: {e}")
+                        emit_event("progress", done=done_count, total=len(todo), downloaded=fetched_count, ok=False, name=f"id={it['id']}")
+                        skipped.append(it)
                     except Exception as e:
                         log(f"[{done_count}/{len(todo)}] ! id={it['id']} failed: {e}")
                         emit_event("progress", done=done_count, total=len(todo), downloaded=fetched_count, ok=False, name=f"id={it['id']}")
@@ -1030,7 +1166,10 @@ def cmd_sync(args) -> int:
                     still_failed.append(it)
                     continue
                 try:
-                    path, fetched, note = download_one(it, outdir, ledger)
+                    path, fetched, note = download_one(
+                        it, outdir, ledger,
+                        max_file_bytes=max_file_bytes, totals=totals, min_free_bytes=min_free_bytes,
+                    )
                     if fetched:
                         fetched_count += 1
                         log(f"  retry + {path.name} ({note})")
@@ -1042,8 +1181,12 @@ def cmd_sync(args) -> int:
             failed = still_failed
 
         seconds = int(round(time.monotonic() - start))
-        log(f"Pass complete: {fetched_count} new file(s) downloaded into {outdir} in {seconds}s")
-        emit_event("complete", downloaded=fetched_count, failed=len(failed), planned=len(todo), done=done_count, seconds=seconds)
+        log(f"Pass complete: {fetched_count} new file(s) downloaded into {outdir} in {seconds}s"
+            + (f" ({len(skipped)} skipped by byte ceiling)" if skipped else ""))
+        emit_event(
+            "complete", downloaded=fetched_count, failed=len(failed), planned=len(todo),
+            done=done_count, seconds=seconds, skipped=len(skipped),
+        )
     return 0
 
 
@@ -1071,6 +1214,21 @@ def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--ble-mac", help="Camera BLE MAC address (overrides GARDECAM_BLE_MAC)")
     common.add_argument("--iface", help="Wi-Fi interface name (overrides GARDECAM_IFACE, e.g. wlan0)")
+    common.add_argument(
+        "--max-file-mb", type=int,
+        default=int(os.environ.get("GARDECAM_MAX_FILE_MB", "2048")),
+        help="Per-file download ceiling in MB (0 = unlimited; default from GARDECAM_MAX_FILE_MB)",
+    )
+    common.add_argument(
+        "--max-total-mb", type=int,
+        default=int(os.environ.get("GARDECAM_MAX_TOTAL_MB", "65536")),
+        help="Total bytes downloaded per pass, in MB (0 = unlimited; default from GARDECAM_MAX_TOTAL_MB)",
+    )
+    common.add_argument(
+        "--min-free-mb", type=int,
+        default=int(os.environ.get("GARDECAM_MIN_FREE_MB", "1024")),
+        help="Stop downloads when free disk space drops below this, in MB (0 = off; default from GARDECAM_MIN_FREE_MB)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     for name in ("inspect", "list", "sync"):
